@@ -1,0 +1,502 @@
+# physiofire configuration: every parameter of the data processing and of the analyses.
+# Read from Python (physiofire.config.load_config) and R (R/config.R). Paths are relative to the repository root.
+
+region:
+  name: iberian_peninsula
+  # Bounding box in degrees (EPSG:4326). Balearic and Canary Islands excluded.
+  lon_min: -10.0
+  lon_max: 4.5
+  lat_min: 35.5
+  lat_max: 44.5
+
+grids:
+  # Both grids are aligned with the region bounds (cell edges at multiples of the resolution).
+  base:
+    resolution_deg: 0.25
+  fine:
+    resolution_deg: 0.05   # analysis grid
+
+troposif:
+  stac_url: https://data-portal.s5p-pal.com/api/s5p-l2
+  collection: L2B_SIF___      # daily, ungridded, already filtered to qa_value > 0.5
+  subset_buffer_deg: 0.1      # keep pixels whose centre lies within region + buffer
+  out_dir: data/raw/troposif/l2b_iberia
+  tmp_dir: data/raw/troposif/_tmp
+  manifest: data/raw/troposif/manifest.csv
+  max_retries: 3
+
+gee:
+  project: your-gee-project   # Google Cloud project registered for Earth Engine (see README, "Credentials")
+  out_dir: data/interim/gee
+  fetch_grid: fine            # GEE aggregates 500 m data to this grid; coarser grids are built locally
+  max_pixels: 65535           # reduceResolution input pixels per output cell
+  fpar:
+    collection: MODIS/061/MCD15A3H   # 4-day composites
+    scf_bit_start: 5          # FparLai_QC bits 5-7 = SCF_QC
+    scf_qc_max: 1             # 0/1 = main (RT) algorithm
+    scale: 0.01               # GEE asset stores integers 0-100 (+ fill 249-255)
+    valid_max_raw: 100        # valid range in asset units (before scaling)
+    composite_days: 4
+    composite_center_days: 1.5  # 4-day composite: time_start + 1.5 d = centre
+    # FparExtra_QC masks (MOD15 C6.1 User Guide, Table 5 "FparExtra_QC"): keep pixel only if value <= max
+    extra_qc:
+      - {name: cloud, bit: 5, nbits: 1, max: 0}     # Internal_CloudMask
+      - {name: cirrus, bit: 4, nbits: 1, max: 0}
+      - {name: cloud_shadow, bit: 6, nbits: 1, max: 0}
+    # Aerosol bit not applied as a mask (MODIS lumps average and high): stored as per-cell fraction
+    aerosol_flag: {bit: 3, nbits: 1, min: 1}        # 1 = average or high aerosol
+    # FparLai_QC masks: MOD09 cloud state inherited in bits 3-4 (MOD15 C6.1 User Guide, Table 5 "FparLai_QC"):
+    # 0 clear, 1 significant clouds, 2 mixed, 3 not defined (assumed clear). Values listed in `exclude` removed.
+    lai_qc_exclude:
+      - {name: mod09_cloud_state, bit: 3, nbits: 2, exclude: [1, 2]}
+  # Plausible range of the MEDIAN of each fetched image (valid cells). Catches scaling errors only;
+  # the fetch stops with an error naming product and date if a median falls outside.
+  plausible_median:
+    fpar: [0.05, 0.95]
+    red: [0.01, 0.40]
+    nir: [0.05, 0.60]
+    blue: [0.005, 0.30]
+  series_rejection:           # full-series download: an image failing plausible_median is logged and excluded;
+    log_file: rejected_images.csv   # (in the series folder) the run stops only on a systematic problem:
+    max_consecutive: 3        # this many rejected images in a row (likely scaling), or
+    max_per_year: 5           # more than this many in one product-year
+  nbar:
+    collection: MODIS/061/MCD43A4   # 500 m, aggregated to the fetch grid
+    bands: {red: Nadir_Reflectance_Band1, nir: Nadir_Reflectance_Band2, blue: Nadir_Reflectance_Band3}
+    max_mandatory_quality: 1  # 0 full BRDF inversion, 1 magnitude inversion
+  boundaries:
+    collection: USDOS/LSIB_SIMPLE/2017
+    countries: [Spain, Portugal]   # mainland polygon of each kept (Balearics, Canaries, Azores, Madeira out)
+  era5land:
+    collection: ECMWF/ERA5_LAND/DAILY_AGGR
+    sw_band: surface_solar_radiation_downwards_sum   # J m-2 per day
+  burn_date_products:               # monthly burned area, per-pixel burn date (day of year) for ignition dating
+    mcd64a1: {collection: MODIS/061/MCD64A1, date_band: BurnDate, uncertainty_band: Uncertainty}
+    vnp64a1: {collection: NASA/VIIRS/002/VNP64A1, date_band: Burn_Date, uncertainty_band: Burn_Date_Uncertainty}
+  burn_date_res_deg: 0.005          # ~500 m native, nearest-neighbour on a lat/lon grid (no aggregation)
+  burn_history_years: [2013, 2025]  # yearly burned fraction per cell (fire-history masks)
+  # Daily surface reflectance, not BRDF-adjusted.
+  # state_1km bits (MOD09 user guide): 0-1 cloud state (0 clear), 2 cloud shadow, 3-5 land/water (1 land),
+  # 6-7 aerosol quantity (3 high), 8-9 cirrus (0 none), 10 internal cloud, 13 adjacent to cloud, 15 internal snow
+  # mask. QC_500m bits 0-1 MODLAND QA (0 ideal, 1 less than ideal).
+  sr_bands: {red: sur_refl_b01, nir: sur_refl_b02, blue: sur_refl_b03}
+  sr_max_sensor_zenith: 40
+  sr_reject_negative: true    # MOD09GA/MYD09GA: drop 500 m pixels with negative reflectance in any band
+  sr_max_negative_fraction: 0.10   # reject the whole image if more screened pixels than this are negative
+  sr_negative_min_pixels: 10000    # ... and it has at least this many screened 500 m pixels (~2500 km2)
+  mod09ga:
+    collection: MODIS/061/MOD09GA   # Terra
+  myd09ga:
+    collection: MODIS/061/MYD09GA   # Aqua
+
+# PAR = par_fraction x ERA5-Land daily downward shortwave (daily mean W m-2). A constant factor rescales SIF/APAR
+# uniformly, so it does not change its standardised anomalies.
+par:
+  source: era5land_shortwave_fraction
+  par_fraction: 0.48
+
+sif:
+  wavelength_nm: 743
+  variable: SIF_Corr_743     # day-length corrected SIF
+  error_variable: SIF_ERROR_743
+  min_quality: 0.5           # the L2B product already keeps only qa_value > 0.5
+  max_cloud_fraction: 0.5
+  exclude_lc_classes: [15, 16]   # TROPOSIF LC_MASK (MCD12C1 2018): 15 snow/ice, 16 barren
+  footprint_subsamples: 4        # k x k sub-points per TROPOMI pixel for footprint-weighted gridding
+  grid_dir: data/interim/troposif_grid
+sif_apar:
+  clip_percentiles: [1, 99]      # optional pooled percentile filter (indices.clip_percentiles); not applied in the analyses
+  min_land_fraction: 0.5         # cells used: at least this fraction inside mainland Spain + Portugal
+  fpar_max_gap_days: 12          # max gap filled when interpolating 4-day fPAR composites to daily
+  fpar_composite_days: 4         # MCD15A3H compositing period (start .. start+3)
+  screening:                     # input validity of SIF/APAR (python -m physiofire.screening_thresholds): below each
+                                 # threshold the relative noise exceeds 2x that of well-conditioned data
+    fpar_min: 0.15
+    par_min: 40.0                # W m-2
+    sif_weight_min: 0.1          # TROPOSIF equivalent full pixels in the cell
+  out_dir: data/processed
+
+anomalies:
+  loess_frac: 0.4          # LOESS window as fraction of the (valid) observations
+  loess_delta_days: 10     # statsmodels lowess `delta` (linear interpolation between fits)
+  loess_min_obs: 365       # cells with fewer valid observations get no LOESS anomaly
+  loess_deseasonalize_first: true   # trend fitted on the deseasonalised series
+  clim_doy_window: 15      # day-of-year median pooled over DOY +- this many days, across years
+  smooth_days: 15
+  trailing_days: [15, 7]   # 2025 fire analysis: trailing windows ending on the evaluated day
+  trailing_min_frac: 0.5   # minimum fraction of valid days in a trailing window
+  # Isolated-spike filter (Hampel type), applied after masking: residual to the running median of the cell's own
+  # series (+- half_window days) > k x robust noise scale (1.4826 MAD) of the cell -> removed. Persistent drops move
+  # the running median too, so they are kept.
+  spike_half_window: 3
+  spike_k: 6
+  spike_min_neighbours: 3
+  methods: [median_doy, loess]   # 2025 fire analysis: median_doy is the reported series; loess is also computed
+
+# 2025 fire analysis: matched comparison of burned and control cells before the large fires of 2025.
+epoch:
+  window_days: 60          # days before ignition (day 0 = ignition date; days -60 .. -1 analysed)
+  grids: [fine]
+  selected_fires: data/fires/selected_fires.csv   # fire table (R/select_fires.R)
+  selection:               # fire sample by rule
+    strata: [shrubland]
+    rule: "shortlist (EFFIS > 2000 ha); stratum shrubland; valid ignition date; no coherence flag; >= 3 controls"
+    # Fires whose ignition date precedes the EFFIS start date by more than this many days are excluded
+    # (exclude = TRUE, reason below): possible merged perimeters or misaligned pre-fire window.
+    max_days_before_effis: 7
+    early_ignition_reason: "Ignition more than 7 days before the EFFIS start date: pre-fire window possibly misaligned"
+  burned_min_fraction: {fine: 0.25}               # burned cell: fraction of the cell inside the perimeter
+  prior_burn:              # burned cells with post-fire recovery are removed (fire kept if cells remain):
+    years: 5               # >= min_fraction of the cell burned in any of the `years` years before the fire year
+    min_fraction: 0.25     # by MCD64A1, VNP64A1, EFFIS perimeters or ESFire30 (Spain)
+  controls:                # per fire, compared with the (burned-fraction weighted) mean of its burned cells
+    n_min: 3               # fewer valid candidates -> fire without controls (not analysed)
+    n_max: 5
+    min_dist_km: 10        # nearest point of the CELL to the perimeter: whole cell outside the immediate strip
+    max_dist_km: 50        # cell centre to the perimeter
+    unburned_since: 2017   # no burn in any year from this one to the fire year, by any of: EFFIS perimeters,
+                           # MCD64A1, VNP64A1 (yearly burn history) and ESFire30 perimeters (Spain only) ...
+    max_burned_fraction: {fine: 0.0}   # ... above this fraction of the cell (0 = not a single burned pixel)
+    min_land_fraction: 0.5
+    max_aridity_rel_diff: 0.15   # |AI_control - AI_burned| / AI_burned (epoch.static.aridity)
+    max_elevation_diff_m: 200    # |elevation_control - elevation_burned| (SRTM 90 m cell mean)
+    vegetation: fuel             # dominant class used for matching and strata: fuel (epoch.fuel.classes, FirEUrisk)
+                                 # or corine (epoch.corine.groups)
+  esfire30:                # Landsat 30 m annual burned-area perimeters, peninsular Spain (Ochoa et al.; CC BY 4.0)
+    doi: 10.5281/zenodo.20257001
+    raw_dir: data/raw/esfire30/zenodo_20257001
+    annual: a/ESFire30_1985_2025/BA_{year}.shp           # annual perimeters (field area_ha / value1)
+    dated: b/ESFire30_2001_2025/burned_areas_{year}_MODIS.shp   # MODIS date-corrected (date, julian_day, area_ha)
+  corine:                  # CORINE Land Cover 2018 (100 m), fraction of each group per cell (GEE, area mean)
+    collection: COPERNICUS/CORINE/V20/100m/2018
+    band: landcover
+    year: 2018
+    groups:                # level-3 codes (all 44 assigned); dominant group = largest fraction of the cell
+      broadleaved: [311]
+      coniferous: [312]
+      mixed_forest: [313]
+      natural_grassland: [321]
+      heathland: [322]       # moors and heathland
+      sclerophyllous: [323]  # sclerophyllous vegetation
+      transitional: [324]    # transitional woodland-shrub
+      sparse_vegetation: [331, 332, 333]   # beaches/dunes, bare rock, sparsely vegetated areas
+      burnt_areas: [334]
+      agricultural: [211, 212, 213, 221, 222, 223, 231, 241, 242]   # arable, permanent crops, pastures, complex
+      agri_natural_mosaic: [243]   # agriculture with significant areas of natural vegetation
+      agroforestry: [244]          # agro-forestry areas (dehesas, montados)
+      artificial: [111, 112, 121, 122, 123, 124, 131, 132, 133, 141, 142]
+      water_wetland: [335, 411, 412, 421, 422, 423, 511, 512, 521, 522, 523]
+  fuel:                    # FirEUrisk European fuel map (python -m physiofire.preprocess.fuel)
+    source: FirEUrisk European fuel map v2.0, first-level fuel types, 1 km, EPSG:3035, circa 2019 (Aragoneses et al. 2023)
+    doi: 10.21950/YABYCN   # e-cienciaDatos, CC BY 4.0; legend in the Product User Manual (Table 1)
+    file: data/raw/fireurisk_fuel/yabycn_v2/FirEUrisk_Europe_fuel_map.tif
+    out_dir: data/interim/static
+    subsamples: 4          # k x k sub-points per 1 km pixel when assigning area to 0.05 deg cells
+    types: [1121, 1122, 1211, 1212, 1301, 1302, 21, 22, 23, 31, 32, 33, 41, 42, 51, 52, 53, 61, 62, 7]
+    # 1121/1122 broadleaf deciduous open/closed, 1211/1212 needleleaf evergreen open/closed, 1301/1302 mixed
+    # open/closed (open = canopy cover 15-70 %, closed = 70-100 %); 21-23 shrubland, fuel depth low/medium/high;
+    # 31-33 grassland, low/medium/high; 41 herbaceous and 42 woody cropland; 51/52/53 "Wet and peat/semi-peat
+    # land - tree / shrubland / grassland"; 61 "Urban continuous fabric", 62 "Urban discontinuous fabric";
+    # 7 "Nonfuel" (water, snow, bare soil, sparse vegetation; also sea). Names as in Table 1 of Aragoneses et al. (2023).
+    # Broadleaf evergreen (1111/1112) and needleleaf deciduous (1221/1222) forest do not occur in the map.
+    classes:               # dominant class = largest fraction of the cell
+      closed_forest: [1122, 1212, 1302]
+      open_forest: [1121, 1211, 1301]
+      shrubland: [21, 22, 23]
+      wet_heath: [51, 52, 53]     # "heathland" in the article
+      grassland: [31, 32, 33]
+      cropland: [41, 42]
+      nonfuel: [61, 62, 7]
+  strata:                  # analysis strata from the fire's dominant class, per classification
+    fuel:
+      woodland: [closed_forest, open_forest]
+      shrubland: [shrubland, wet_heath]
+      grassland: [grassland]
+    corine:
+      woodland: [broadleaved, coniferous, mixed_forest]
+      shrubland: [heathland, sclerophyllous, transitional]
+      grassland: [natural_grassland]
+  static:
+    dem: CGIAR/SRTM90_V4    # 90 m
+    aridity_years: [1991, 2020]   # years of the aridity index (= SPEI reference period)
+    aridity:                # python -m physiofire.preprocess.aridity_era5land
+      source: ERA5-Land daily precipitation and FAO-56 Penman-Monteith ET0 (water balance of the SPEI), 0.1 deg
+      method: mean over aridity_years of the annual ratio sum(P) / sum(ET0) (Begueria et al., 2025); 0.05 deg cells
+        take the containing 0.1 deg cell
+      file_pattern: aridity_era5land_{grid}.nc
+      out_dir: data/interim/static
+  # Anomaly series: each cell's anomaly is divided by its own SD over the days before the epoch window (pre-ignition
+  # data only). Reported series: median by day of year with a 15-day trailing mean. The LOESS series (trend fitted
+  # only on data before day -60, epoch.loess_trend_end_day) is also computed.
+  series: [median_doy_trail15, loess_trail15]
+  main_series: median_doy_trail15
+  loess_trend_end_day: -60 # LOESS trend estimated with data before this day; held at its last value afterwards
+  # SIF/APAR is computed twice: 'sif_apar_nopersist' (fPAR never extrapolated; reported in the article) and
+  # 'sif_apar' (last valid fPAR composite carried forward at most this many days).
+  fpar_persist_days: 5
+  expected_sign: {sif_apar: -1, ndvi: -1, evi: -1, fwi: 1, aed: 1, spei: -1}   # direction of the pre-fire signal;
+                           # suffixed variables (sif_apar_nopersist, ndvi_terra, evi_nbar, ...) take the sign of
+                           # their base name
+  # Optical indices: ndvi/evi = Terra + Aqua combined (mean of MOD09GA and MYD09GA when both are valid, the valid
+  # one otherwise). With optical_sensitivity, each platform and NBAR (MCD43A4) are also computed.
+  optical_sensitivity: true
+  cutoff_offset_days: {ndvi_nbar: -8, evi_nbar: -8}   # NBAR uses observations up to t+7: masked from day -8
+  # Spike filter only for satellite retrievals; FWI and AED are meteorological (not filtered).
+  spike_filter_variables: [sif_apar, ndvi, evi]
+  # AED as the EDDI at eddi.epoch_scale_days, already standardised against 1991-2020: no DOY anomaly, no extra
+  # smoothing or standardisation; masked from ignition like every variable.
+  aed_index: eddi
+  # SPEI-3: daily SPEI-90 of 2025 of the ERA5-Land cells containing the epoch cells (Rscript R/fires_spei3_spring.R),
+  # already standardised against 1991-2020, so it enters as the EDDI. Only 2025 days are in the file.
+  spei:
+    variable: spei_090
+    file: data/processed/epoch/spei3_fires_2025_daily.csv
+  prestandardised: [aed, spei_090]
+  effect_threshold_sd: 0.5 # lead time: consecutive days up to day -1 with the effect beyond this, in the expected sign
+  bootstrap_n: 2000        # fire-level bootstrap for confidence intervals
+  ci_level: 0.95
+  out_dir: data/processed/epoch
+
+fires:
+  case_year: 2025
+
+# Active-fire detections (FIRMS archive download, one request per country)
+firms:
+  raw_dir: data/raw/firms              # {spain,portugal}/DL_FIRE_{source}_{id}/fire_{archive,nrt}_*.csv
+  out_dir: data/interim/firms
+  viirs_sources: [SV-C2, J1V-C2, J2V-C2]   # S-NPP, NOAA-20, NOAA-21 (375 m)
+  modis_source: M-C61                  # MODIS C6.1 (1 km), not used for dating
+  keep_type: 0                         # standard archive: 0 = presumed vegetation fire (2 = static land source, 3 = offshore)
+  viirs_drop_confidence: [l]           # VIIRS classes l/n/h: drop low only
+  modis_min_confidence: 30             # MODIS 0-100: < 30 = low
+  static_type: 2                       # NRT files have no 'type': mask built from archive type-2 detections ...
+  static_buffer_m_viirs: 500           # ... buffered by this distance for VIIRS NRT detections
+  static_buffer_m_modis: 1000          # ... and this for MODIS NRT detections
+  peninsula_mask: data/interim/gee/mask_peninsula_fine.nc   # land_fraction > 0 keeps mainland cells (islands out)
+
+# EFFIS burnt area perimeters (public "real-time updated" database, MODIS 250 m, fires of ~30 ha or more).
+# The database is updated twice a day: raw_dir holds the download used in the study (7 November 2026).
+effis:
+  url: https://forest-fire.emergency.copernicus.eu/downloads/data.request.form/effis_layer.zip
+  raw_dir: data/raw/effis/20261107
+  layer: effis_layer/modis.ba.poly.shp
+  countries: [ES, PT]
+  years: [2018, 2026]
+  out_dir: data/interim/fires
+
+# Ignition date of each perimeter (R/fire_candidates.R). A late date would let post-ignition data enter the pre-fire
+# window, so ignition = EARLIEST of: EFFIS FIREDATE, first VIIRS detection (cleaned FIRMS), first MCD64A1 and first
+# VNP64A1 burn date, each inside the perimeter and within
+# [FIREDATE - ignition_window_before_days, FINALDATE + ignition_window_after_days].
+# Coherence flag (fire excluded): any VIIRS detection or MCD64A1/VNP64A1 burn date inside the perimeter in
+# [FIREDATE - prior_lookback_days, FIREDATE - ignition_window_before_days) = possible merged perimeters or earlier
+# fire. prior_lookback_days = 30 + 60-day epoch window, so the whole pre-ignition window is checked.
+ignition:
+  sources: [effis, viirs, mcd64a1, vnp64a1]
+  ignition_window_before_days: 30
+  ignition_window_after_days: 1
+  prior_lookback_days: 90
+  review_early_days: 3       # marker only: ignition more than this many days before FIREDATE
+  burn_date_dir: data/interim/gee/burndate   # {product}_burndate_*.nc (python -m physiofire.download.gee burn_dates)
+
+# Candidate fires (R/fire_shortlist.R)
+shortlist:
+  min_area_ha: 2000
+
+# Canadian Fire Weather Index System (xclim.compute.fire.cffwis_indices, xclim 1.0.0) from ERA5-Land hourly data on
+# its native 0.1 deg grid (cell centres at multiples of 0.1 deg; no resampling).
+# Inputs (daily): temperature, relative humidity (from the 2 m dew point) and 10 m wind speed at noon_utc_hour; 24 h
+# precipitation = sum of the hourly images T(noon+1) of day d-1 .. T(noon) of day d (GEE `_hourly` bands hold the
+# amount of the hour ENDING at the image time).
+# Continuous calculation from `start` with the standard start-up codes (FFMC 85, DMC 6, DC 15), no fire-season
+# start-up/shutdown and no overwintering. The CEMS FWI (EWDS) is the operational reference for the consistency check.
+fwi:
+  collection: ECMWF/ERA5_LAND/HOURLY
+  bands:
+    tas: temperature_2m                   # K
+    tdew: dewpoint_temperature_2m         # K
+    u10: u_component_of_wind_10m          # m s-1
+    v10: v_component_of_wind_10m          # m s-1
+    pr_hourly: total_precipitation_hourly # m, hour ending at the image time
+  noon_utc_hour: 12        # local solar noon in the region: 11:42 (4.5 E) to 12:40 (10 W) UTC
+  start: "2017-01-01"      # spin-up of ~16 months before the TROPOMI record
+  native_res_deg: 0.1
+  inputs_dir: data/interim/era5land_fwi    # monthly input files fwi_inputs_YYYYMM.nc
+  out_dir: data/interim/era5land_fwi
+  cems:                    # operational reference
+    url: https://ewds.climate.copernicus.eu/api
+    dataset: cems-fire-historical-v1
+    product_type: reanalysis
+    dataset_type: [consolidated_dataset, intermediate_dataset]   # tried in this order
+    system_version: "4_1"
+    grid: "0.25/0.25"
+    raw_dir: data/raw/cems_fwi
+
+# Atmospheric evaporative demand: FAO-56 Penman-Monteith reference evapotranspiration (ET0, short grass) from
+# ERA5-Land daily fields on the native 0.1 deg grid (same source and grid as the FWI and PAR).
+aed:
+  daily_collection: ECMWF/ERA5_LAND/DAILY_AGGR
+  hourly_collection: ECMWF/ERA5_LAND/HOURLY   # wind speed (mean of hourly speeds)
+  bands:
+    tmax: temperature_2m_max
+    tmin: temperature_2m_min
+    tdew: dewpoint_temperature_2m              # daily mean dew point -> actual vapour pressure (FAO-56 Eq. 14)
+    rs: surface_solar_radiation_downwards_sum  # J m-2 day-1
+    ps: surface_pressure                       # Pa, daily mean -> psychrometric constant
+    u10: u_component_of_wind_10m
+    v10: v_component_of_wind_10m
+  albedo: 0.23             # FAO-56 reference grass
+  start: "2017-01-01"
+  inputs_dir: data/interim/era5land_aed
+  out_dir: data/interim/era5land_aed
+
+eddi:                    # Evaporative Demand Drought Index (Rscript R/eddi.R)
+  method: log-logistic fitted by unbiased PWM, one fit per day of year (29 February removed), as recommended by
+    Noguera et al. (2022, Int. J. Climatol. 42, 834-849) and as the daily SPEI; sign of Hobbins et al. (2016),
+    positive = higher evaporative demand (no inversion)
+  et0: water balance of the SPEI (timescale.spei.out_dir, water_balance_YYYY.nc, variable et0)
+  scales_days: [15, 30, 60, 90, 180, 365]   # = timescale.spei.scales_days
+  reference: [1991, 2020]
+  clip: 3.09                                # as the SPEI (timescale.spei.clip)
+  period: ["2017-01-01", "2025-12-31"]      # output days
+  epoch_scale_days: 15                      # 2025 fire analysis (plays the role of the 15-day trailing mean)
+  out_file: data/interim/spei/eddi.nc       # (time, cell) with lon01, lat01 of ERA5-Land cells
+
+# Time-scale analysis: SPEI accumulation scale and lag of maximum correlation of SIF/APAR, NDVI and EVI in unburned
+# natural vegetation (python -m physiofire.timescale).
+timescale:
+  period: ["2018-05-01", "2025-12-31"]
+  cells:
+    grid: fine
+    min_land_fraction: 0.5
+    fuel_classes: [closed_forest, open_forest, shrubland, wet_heath, grassland]   # dominant FirEUrisk class
+    unburned_since: 2013   # any burned area since this year by MCD64A1, VNP64A1, EFFIS (from 2018) or ESFire30 -> out
+  strata:
+    shrubland: [shrubland, wet_heath]   # main stratum; wet_heath (heathland) also reported alone
+    forest: [closed_forest, open_forest]
+    grassland: [grassland]               # reference
+  aridity_classes: {semiarid: [0.0, 0.5], dry_subhumid: [0.5, 0.65], humid: [0.65, 100]}   # index: epoch.static.aridity
+  vegetation:
+    main: [sif_apar, ndvi, evi]        # ndvi/evi = Terra + Aqua combined
+    secondary: [sif, sif_par, fpar]    # descriptive only
+    fpar_interpolation: centred        # linear between composites, no extrapolation
+    screening: same_as_sif_apar        # sif_apar.screening and anomalies.spike_k
+  anomalies:
+    method: median_doy                 # +- anomalies.clim_doy_window days, climatology over `period`
+    smooth_days: 15                    # centred mean, same for all variables
+    smooth_min_frac: 0.5
+    standardise: whole_period_sd       # SD of the smoothed anomaly of each cell over the whole period
+  spei:
+    scales_days: [15, 30, 60, 90, 180, 365]
+    reference: [1991, 2020]
+    distribution: log-logistic         # unbiased PWM; one fit per day of year; 29 February removed
+    package: SPEI 1.8.1 (R, CRAN)      # checked on synthetic data (R/tests/test_spei.R)
+    clip: 3.09                         # every SPEI value is clipped to [-3.09, +3.09] (p = 0.001 per tail): +-Inf
+                                       # (outside the support of the fitted log-logistic) and finite values beyond
+                                       # alike, keeping the ordering. Clipped values per scale and cell: spei_clamped.csv
+    grid: native_era5land_0.1          # 0.05 deg cells take the containing 0.1 deg cell
+    precip_source: ECMWF/ERA5_LAND/HOURLY total_precipitation_hourly   # sum of the 24 hours of the UTC day
+    et0: fao56_era5land                # physiofire.preprocess.aed
+    precip_dir: data/interim/era5land_precip
+    out_dir: data/interim/spei
+  aed_secondary: true                  # AED as secondary explanatory variable
+  aed_index: eddi                      # EDDI at the SPEI scales (eddi section); most negative correlation over
+                                       # scales and lags
+  scale_lag:
+    months: [4, 5, 6, 7, 8, 9, 10]     # vegetation day t in April-October; all years pooled
+    lags_days: [0, 60]
+    correlation: pearson
+    permutations: 199                  # whole-year permutation of the vegetation series; max over scales x lags
+    alpha: 0.05
+    h1_min_fraction: 0.60              # scale criterion: SIF/APAR scale shorter (strictly) than NDVI and than EVI
+    h1_ties_count_as_shorter: false
+    h2_scale_days: 90                  # lag criterion at SPEI-3
+    h2_max_median_lag_diff_days: -5    # median L(SIF/APAR) - L(NDVI or EVI) <= -5, CI entirely below 0
+    bootstrap_block_deg: 1.0
+  bootstrap_n: 2000
+  out_dir: data/processed/timescale
+
+# Sensitivity analyses of the scale criterion (Table 2): SIF/APAR corrected for PAR and NDVI/EVI degraded to the
+# noise level of SIF/APAR (python -m physiofire.timescale_sensitivity). Series, filters, climatology, strata,
+# permutations and bootstrap as in `timescale`; smoothing and lags below.
+timescale_sensitivity:
+  smoothing: backward                  # 15-day mean ending at t
+  lags_days: [-15, 60]
+  par_correction:
+    fit_spei_scale_days: 90            # slope of z(SIF/APAR) on z(PAR) fitted on April-October days with
+    fit_min_spei: 0.0                  # SPEI-90 >= 0 (outside drought), applied to all days, before smoothing
+    min_days: 30                       # fewer fit days -> corrected SIF/APAR missing for the cell
+  noise:
+    replicate_seeds: [42, 43, 44, 45, 46]
+    f_cap: 0.99                        # target noise fraction capped (f >= 1 cannot be reached by adding noise)
+    robust_h1: median_replicate        # scale criterion evaluated in the replicate with the median fraction
+  out_dir: data/processed/timescale_sensitivity
+
+# Drought onsets from daily SPEI-3 (python -m physiofire.onsets). Candidate day i: SPEI-3 below `threshold` on day i
+# and the following min_duration_days - 1 days, with a fall of at least min_fall from its maximum over the previous
+# fall_days days. Candidates of a cell closer than min_separation_days keep the first.
+onsets:
+  spei_scale_days: 90
+  threshold: -1.0
+  min_duration_days: 30
+  min_fall: 1.0
+  fall_days: 30
+  min_separation_days: 90
+  months: [3, 4, 5, 6, 7, 8, 9]        # onset month
+  data_window_days: [-30, 105]         # onset kept if these days relative to onset lie inside timescale.period
+  event_max_onset_gap_days: 15         # events: 8-neighbour connected cells with onsets within +- this ...
+  event_min_cells: 10                  # ... and at least this many cells (all fuel classes)
+  out_dir: data/processed/onset_detection
+
+# Onset analysis: calibrated detection of sustained vegetation declines at drought onset
+# (python -m physiofire.onset_detection). Episodes: onsets in events (`onsets`), series of `timescale`.
+onset_detection:
+  seasons: {spring: [3, 4, 5], summer: [6, 7, 8, 9]}   # by the onset month of each cell-episode
+  main_season: summer                  # spring: sample counts only
+  strata: [shrubland, forest, grassland]               # shrubland is the main stratum
+  indicator: sif_apar                  # main; PAR-corrected SIF/APAR (sif_apar_corr) as sensitivity
+  references: [ndvi, evi]
+  baseline_days: [-60, -31]            # mean of the valid DAILY anomalies (/ SD of the smoothed series)
+  baseline_min_obs: 8
+  run_days: 15                         # run: z valid on the start and >= run_min_valid valid z in [s, s+14]
+  run_min_valid: 8
+  start_days: [-30, 16]                # run starts; detection dated at confirmation s + 14 in [-16, +30]
+  max_gap_days: 15                     # evaluable if no stretch without eligible starts exceeds this in [-30, +16]
+  null_windows:
+    pseudo_onset_days: [1, 15]
+    pseudo_onset_months: [5, 6, 7, 8, 9, 10]   # covers the +-1 month pooling of June-September
+    main: strict                       # SPEI-90 >= -1 on every day of [-60, +30]
+    sensitivity: no_onset              # no onset candidate (any month) in [-90, +30]
+  far: 0.05                            # null detection rate of the calibrated threshold
+  far_sensitivity: 0.10
+  calibration:
+    month_pool: 1                      # onset month +- 1
+    min_windows: 300                   # per coverage class; fallback: baseline-observation tercile, then the pool
+  bootstrap_n: 2000                    # blocks: year x 1 deg tile; seed: random_seed
+  out_dir: data/processed/onset_detection
+
+random_seed: 42
+
+paths:
+  raw: data/raw
+  interim: data/interim
+  processed: data/processed
+  fires: data/fires
+  figures: figures
+
+# Exploratory daily series (Fig. 4 and Supplementary Figs. S1-S6; descriptive only). Cells chosen by the fixed rules
+# below, without looking at SIF/APAR or the optical series.
+explore_timeseries:
+  fires:                               # data/fires/selected_fires.csv (not excluded)
+    ignition_month: "2025-08"
+    per_country: 3                     # largest by EFFIS burned_ha in ES and in PT
+    burned_cell_veg: [shrubland, wet_heath]   # burned cell = highest burned fraction among cells of these classes
+    controls_per_cell: 2               # the fire's controls with the lowest matching score (R/epoch_cells.R)
+  drought:                             # cells of the time-scale analysis, drought onsets in events (onsets)
+    onset_window: ["2022-06-01", "2022-09-30"]
+    fuel_class: shrubland
+    n_events: 4                        # largest events (cells) with a shrubland cell; per event, the shrubland cell
+                                       # nearest the mean position of the event's cells
+  months: [4, 10]                      # April-October of the case year
+  smoothing: backward                  # 15-day mean ending on the day (timescale.anomalies.smooth_days, min_frac)
+  out_dir: data/interim/explore

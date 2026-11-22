@@ -1,0 +1,35 @@
+# physiofire: Python environment (downloads, gridded processing and the Python analyses).
+# Create:  conda env create -f environment.yml
+# Exact versions used in the study: environment.lock.yml (conda env export; conda env create -f environment.lock.yml).
+name: physiofire
+channels:
+  - conda-forge
+dependencies:
+  # --- Python: download, gridding, indices, anomalies ---
+  - python=3.11
+  - pip
+  - numpy
+  - libblas=*=*openblas   # OpenBLAS, not MKL: MKL loads its CPU-specific DLLs from PATH at run time, so numpy
+                          # BLAS calls crashed (0xc06d007f) when python.exe ran without activating the env
+  - pandas
+  - xarray
+  - dask
+  - bottleneck        # xarray interpolate_na with max_gap
+  - netcdf4
+  - zarr
+  - rioxarray
+  - libgdal-hdf4      # GDAL HDF4 driver plugin, needed to read MODIS MCD15A3H (HDF4-EOS)
+  - geopandas
+  - scipy
+  - statsmodels
+  - xclim=1.0.0       # Canadian FWI System (xclim.compute.fire.cffwis_indices); pinned: module layout changed in 1.0
+  - scikit-learn
+  - matplotlib        # quick-look plots only; publication figures are made in R
+  - pyyaml
+  - earthaccess
+  - cdsapi
+  - earthengine-api   # MODIS, VIIRS, ERA5-Land, CORINE and SRTM aggregated in Google Earth Engine
+  - pytest
+  - ipykernel
+# R (fire sample, 2025 fire statistics, SPEI/EDDI, figures) is not managed here: use R 4.6 from CRAN and
+# renv (renv.lock).

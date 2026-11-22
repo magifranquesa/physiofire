@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below. Please also cite the article once it is published."
+type: software
+title: "physiofire: satellite chlorophyll fluorescence (SIF/APAR), drought and fire-prone conditions in the Iberian Peninsula"
+abstract: >-
+  Analysis code and configuration of the study "Drought sensitivity versus anticipation: satellite chlorophyll
+  fluorescence and fire-prone conditions in the Iberian Peninsula": a matched comparison of burned and unburned
+  cells before the large fires of 2025, the drought accumulation time scale of SIF/APAR, NDVI and EVI, and the
+  calibrated detection of vegetation declines at drought onset, from TROPOMI SIF, MODIS, ERA5-Land and a daily
+  SPEI at 0.05 degrees for 2018-2025.
+authors:
+  - family-names: Franquesa
+    given-names: Magí
+    affiliation: "Instituto Pirenaico de Ecología (IPE-CSIC), Zaragoza, Spain"
+    orcid: "https://orcid.org/0000-0003-3101-0394"
+license: MIT
+version: 1.0.0
+keywords:
+  - solar-induced chlorophyll fluorescence
+  - TROPOMI
+  - SIF/APAR
+  - drought
+  - SPEI
+  - fire danger
+  - Fire Weather Index
+  - Iberian Peninsula
